@@ -388,7 +388,11 @@ func (a app) buildDoctorReport(ctx context.Context) doctorOutput {
 		addOK("login")
 		report.Checks = append(report.Checks, a.accessTokenCacheCheck(account, time.Now()))
 		if token, err := a.refreshAccessToken(ctx, cfg); err != nil {
-			addFail("token_refresh", err, "run winthrop login again")
+			fix := "run winthrop login again"
+			if errors.Is(err, errNotLocked) {
+				fix = "retry when no other winthrop command is running"
+			}
+			addFail("token_refresh", err, fix)
 		} else {
 			addOK("token_refresh")
 			report.Checks = append(report.Checks, a.scopesCheck(ctx, cfg, token.AccessToken))

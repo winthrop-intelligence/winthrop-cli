@@ -28,6 +28,9 @@ func (a app) activeAccount(cfg config.Config) (string, error) {
 	return account, nil
 }
 
+// errNotLocked means that a login was not refreshed for want of the login lock.
+var errNotLocked = errors.New("could not lock the stored login, so it was not refreshed; retry when no other winthrop command is running")
+
 // refreshAccessToken returns the cached access token of the stored login, or a
 // new one if that is no longer usable.
 func (a app) refreshAccessToken(ctx context.Context, cfg config.Config) (oauth.TokenResponse, error) {
@@ -40,12 +43,13 @@ func (a app) refreshAccessToken(ctx context.Context, cfg config.Config) (oauth.T
 	}
 
 	// A refresh replaces the stored login, so the lock is held from reading it
-	// to saving it. No command fails for want of the lock: it goes on without,
-	// and then saves the tokens but leaves the grant record alone.
-	unlock, lockErr := a.store.Lock()
-	if lockErr == nil {
-		defer unlock()
+	// to saving it. Nothing is refreshed without it, as saving could then
+	// overwrite a login that another command saved meanwhile.
+	unlock, err := a.store.Lock()
+	if err != nil {
+		return oauth.TokenResponse{}, fmt.Errorf("%w: %w", errNotLocked, err)
 	}
+	defer unlock()
 	// Another command may have refreshed or replaced the login meanwhile.
 	account, err = a.activeAccount(cfg)
 	if err != nil {
@@ -61,7 +65,7 @@ func (a app) refreshAccessToken(ctx context.Context, cfg config.Config) (oauth.T
 	if err != nil {
 		return oauth.TokenResponse{}, fmt.Errorf("read refresh token: %w", err)
 	}
-	token, _, err := a.refreshStoredLogin(ctx, cfg, account, refreshToken, lockErr == nil)
+	token, _, err := a.refreshStoredLogin(ctx, cfg, account, refreshToken)
 	if err != nil {
 		return oauth.TokenResponse{}, err
 	}
@@ -74,28 +78,21 @@ func (a app) refreshAccessToken(ctx context.Context, cfg config.Config) (oauth.T
 // refreshToken was read, nothing is saved and stored is empty. If only saving
 // fails, the new tokens are returned along with the error.
 //
-// The caller holds the login lock, or passes locked as false if it could not be
-// had, which leaves the grant record alone.
-func (a app) refreshStoredLogin(ctx context.Context, cfg config.Config, account string, refreshToken string, locked bool) (token oauth.TokenResponse, stored string, err error) {
-	if locked {
-		// Listed first, so that a later login checks this one however the refresh
-		// goes, even if the response leaves out the scopes.
-		a.rememberClient(cfg)
-	}
+// The caller holds the login lock.
+func (a app) refreshStoredLogin(ctx context.Context, cfg config.Config, account string, refreshToken string) (token oauth.TokenResponse, stored string, err error) {
+	// Listed first, so that a later login checks this one however the refresh
+	// goes, even if the response leaves out the scopes.
+	a.rememberClient(cfg)
 	token, err = oauth.Client{Config: cfg, HTTP: a.httpClient}.Refresh(ctx, refreshToken)
 	if err != nil {
 		return oauth.TokenResponse{}, refreshToken, err
 	}
-	// The lock keeps others out, but not an older version, a forced login that
-	// went on without it, or anyone at all if this refresh does not hold it.
+	// The lock does not keep out an older version, which does not take it. If
+	// this read fails, the tokens are saved all the same, as losing the rotated
+	// refresh token is the greater danger.
 	current, err := a.store.GetRefreshToken(account)
-	switch {
-	case errors.Is(err, keyring.ErrNotFound), err == nil && current != refreshToken:
+	if errors.Is(err, keyring.ErrNotFound) || (err == nil && current != refreshToken) {
 		return token, "", nil
-	case err != nil && !locked:
-		// Without the lock or this read, a newer login could be overwritten.
-		// With the lock, losing the rotated token is the greater danger.
-		return token, refreshToken, fmt.Errorf("check the stored login before saving the refreshed one: %w", err)
 	}
 	stored = refreshToken
 	if token.RefreshToken != "" && token.RefreshToken != refreshToken {
@@ -107,8 +104,6 @@ func (a app) refreshStoredLogin(ctx context.Context, cfg config.Config, account 
 	if err := a.saveAccessToken(account, token, stored, time.Now()); err != nil {
 		return token, stored, err
 	}
-	if locked {
-		a.rememberRefresh(cfg, refreshToken, stored, token.Scope)
-	}
+	a.rememberRefresh(cfg, refreshToken, stored, token.Scope)
 	return token, stored, nil
 }

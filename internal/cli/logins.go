@@ -15,9 +15,8 @@ import (
 )
 
 // This file reads and writes the stored logins and the grant record. They are
-// written under the login lock, except by a forced login or a refresh that
-// could not have it. The lock is not re-entrant: each function here that writes
-// either takes it or says that its caller holds it.
+// only written under the login lock. The lock is not re-entrant: each function
+// here that writes either takes it or says that its caller holds it.
 
 // storedLogin returns the active account of cfg.ClientID and its refresh token.
 func (a app) storedLogin(cfg config.Config) (account string, refreshToken string, err error) {

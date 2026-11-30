@@ -72,6 +72,31 @@ func TestLockFileExcludesOtherProcesses(t *testing.T) {
 	}
 }
 
+// A sandbox may let the file be read but not written.
+func TestLockFileThatCanOnlyBeReadStillExcludes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "login.lock")
+	if err := os.WriteFile(path, nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	// Windows cannot remove a read-only file when the test cleans up.
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+	unlock, err := lockFile(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockFile(path, 0); !errors.Is(err, errLockHeld) {
+		t.Fatalf("error = %v, want %v", err, errLockHeld)
+	}
+	unlock()
+
+	again, err := lockFile(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again()
+}
+
 func TestLockFailsWhenItsFileCannotBeMade(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "home")
 	// No directory can be made below a file.

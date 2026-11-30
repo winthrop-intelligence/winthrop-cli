@@ -11,8 +11,10 @@ import (
 )
 
 const (
-	loginLockName     = "login.lock"
-	loginLockTimeout  = 10 * time.Second
+	loginLockName = "login.lock"
+	// loginLockTimeout is longer than the 30 seconds that a refresh request,
+	// made under the lock, may take.
+	loginLockTimeout  = 45 * time.Second
 	lockRetryInterval = 10 * time.Millisecond
 )
 
@@ -36,12 +38,10 @@ func (KeyringStore) Lock() (unlock func(), err error) {
 
 // lockFile takes an exclusive lock on the file at path, creating it if needed,
 // and waits up to timeout for another holder. The operating system releases the
-// lock of a process that dies, so none is ever left behind.
+// lock of a process that dies, so none is ever left behind. Locking writes
+// nothing, so a file that can only be read, as in a sandbox, serves too.
 func lockFile(path string, timeout time.Duration) (unlock func(), err error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := openLockFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -60,4 +60,18 @@ func lockFile(path string, timeout time.Duration) (unlock func(), err error) {
 		}
 		time.Sleep(lockRetryInterval)
 	}
+}
+
+func openLockFile(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err == nil {
+		return file, nil
+	}
+	if readOnly, readErr := os.Open(path); readErr == nil {
+		return readOnly, nil
+	}
+	return nil, err
 }

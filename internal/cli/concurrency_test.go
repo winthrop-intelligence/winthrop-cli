@@ -16,12 +16,12 @@ import (
 // from a hook in the fake store or the test server.
 
 const (
-	lockedMessage  = "login stopped, as the stored logins could not be locked; the new login was not saved"
-	unlockedNotice = "warning: --force: could not lock the stored logins"
+	lockedMessage     = "login stopped, as the stored logins could not be locked; the new login was not saved"
+	notRefreshedError = "could not lock the stored login, so it was not refreshed"
 )
 
 // saveNewerLogin stores what a login of clientID saves, whatever the lock says,
-// as a forced login without the lock does.
+// as an older version, which does not take it, does.
 func (f *cliFixture) saveNewerLogin(clientID string, scopes string) {
 	account := f.account(clientID)
 	token := oauth.TokenResponse{AccessToken: "secret-newer-access", ExpiresIn: 3600}
@@ -184,7 +184,7 @@ func TestNoOtherLoginIsSavedWhileOneIsBeingSaved(t *testing.T) {
 	if other.err == nil {
 		t.Fatalf("competing login succeeded: %s", other.stdout)
 	}
-	assertContains(t, other.err.Error(), lockedMessage, "lock is held", "Retry", "winthrop login --force --client-id reader")
+	assertContains(t, other.err.Error(), lockedMessage, "lock is held", "Retry")
 	f.assertGrants(scopesByClient{"writer": {"offline_access", "winad_read", "winad_write"}})
 }
 
@@ -324,23 +324,20 @@ func TestLoginChangedAfterBeingLearnedIsUnknown(t *testing.T) {
 }
 
 func TestRefreshDoesNotOverwriteALoginSavedMeanwhile(t *testing.T) {
-	for name, lockErr := range map[string]error{"locked": nil, "without the lock": errors.New("no locks here")} {
-		for _, args := range useCommands {
-			t.Run(args[0]+" "+name, func(t *testing.T) {
-				f := newCLIFixture(t)
-				t.Setenv(config.EnvClientID, "writer")
-				f.addRecordedLogin("writer", readLogin)
-				f.answerRefresh("writer", readLogin)
-				f.tokenInfo["secret-access-writer"] = strings.Fields(readLogin)
-				f.store.lockErr = lockErr
-				f.onRefresh = func() { f.saveNewerLogin("writer", writeLogin) }
+	for _, args := range useCommands {
+		t.Run(args[0], func(t *testing.T) {
+			f := newCLIFixture(t)
+			t.Setenv(config.EnvClientID, "writer")
+			f.addRecordedLogin("writer", readLogin)
+			f.answerRefresh("writer", readLogin)
+			f.tokenInfo["secret-access-writer"] = strings.Fields(readLogin)
+			f.onRefresh = func() { f.saveNewerLogin("writer", writeLogin) }
 
-				f.mustRun(args...)
+			f.mustRun(args...)
 
-				f.assertNewerLogin("writer")
-				f.assertGrants(scopesByClient{"writer": {"offline_access", "winad_read", "winad_write"}})
-			})
-		}
+			f.assertNewerLogin("writer")
+			f.assertGrants(scopesByClient{"writer": {"offline_access", "winad_read", "winad_write"}})
+		})
 	}
 }
 
@@ -409,56 +406,59 @@ func TestRefreshDoesNotRestoreALoginRemovedMeanwhile(t *testing.T) {
 	f.assertGrants(scopesByClient{})
 }
 
-func TestRefreshWhoseRecheckFails(t *testing.T) {
-	failRecheck := func(f *cliFixture) {
-		f.onRefresh = func() { f.store.refreshTokenErr = errors.New("keychain locked") }
+func TestRefreshWhoseRecheckFailsSavesTheRotatedToken(t *testing.T) {
+	f := newWriterFixture(t)
+	f.onRefresh = func() { f.store.refreshTokenErr = errors.New("keychain locked") }
+
+	f.mustRun("token")
+
+	f.store.refreshTokenErr = nil
+	if got := f.storedRefreshToken("writer"); got != "secret-rotated-writer" {
+		t.Fatalf("stored refresh token = %q", got)
 	}
-	t.Run("with the lock the rotated token is saved", func(t *testing.T) {
-		f := newWriterFixture(t)
-		failRecheck(f)
-
-		f.mustRun("token")
-
-		if got := f.storedRefreshToken("writer"); got != "secret-rotated-writer" {
-			t.Fatalf("stored refresh token = %q", got)
-		}
-	})
-	t.Run("without the lock nothing is overwritten", func(t *testing.T) {
-		f := newWriterFixture(t)
-		f.store.lockErr = errors.New("no locks here")
-		failRecheck(f)
-		before := f.snapshot()
-
-		result := f.run("token")
-
-		if result.err == nil {
-			t.Fatal("token succeeded, want error")
-		}
-		assertContains(t, result.err.Error(), "check the stored login", "keychain locked")
-		f.assertUnchanged(before)
-	})
 }
 
-func TestCommandsWorkWithoutTheLock(t *testing.T) {
+// Saving without the lock could overwrite a login saved meanwhile, so nothing
+// is refreshed without it.
+func TestCommandsDoNotRefreshWithoutTheLock(t *testing.T) {
 	for _, args := range useCommands {
 		t.Run(args[0], func(t *testing.T) {
 			f := newWriterFixture(t)
 			f.store.lockErr = errors.New("no locks here")
-			record := f.rawGrants()
+			before := f.snapshot()
 
-			result := f.mustRun(args...)
+			result := f.run(args...)
 
-			if result.stderr != "" || strings.Contains(result.stdout, "no locks here") {
-				t.Fatalf("stdout = %q, stderr = %q", result.stdout, result.stderr)
+			if result.err == nil {
+				t.Fatalf("command succeeded: %s", result.stdout)
 			}
-			if got := f.storedRefreshToken("writer"); got != "secret-rotated-writer" {
-				t.Fatalf("stored refresh token = %q", got)
+			output := result.stdout + result.stderr + result.err.Error()
+			assertContains(t, output, notRefreshedError, "no locks here", "retry")
+			if strings.Contains(output, "run winthrop login again") {
+				t.Fatalf("output suggests logging in again: %s", output)
 			}
-			assertContains(t, f.store.values["access:"+f.account("writer")], "secret-access-writer")
-			// The record is left for a command that can lock it.
-			if f.rawGrants() != record {
-				t.Fatalf("grant record = %q, want %q", f.rawGrants(), record)
+			if len(f.refreshed) != 0 {
+				t.Fatalf("refreshed = %v, want none", f.refreshed)
 			}
+			f.assertUnchanged(before)
+		})
+	}
+}
+
+func TestCommandsUseACachedTokenWithoutTheLock(t *testing.T) {
+	for _, args := range useCommands {
+		t.Run(args[0], func(t *testing.T) {
+			f := newWriterFixture(t)
+			f.mustRun("token")
+			f.store.lockErr = errors.New("no locks here")
+			before := f.snapshot()
+
+			f.mustRun(args...)
+
+			if len(f.refreshed) != 1 {
+				t.Fatalf("refreshed = %v, want only the first", f.refreshed)
+			}
+			f.assertUnchanged(before)
 		})
 	}
 }
@@ -494,83 +494,62 @@ func TestLoginCheckIsNotMisledByARefreshMeanwhile(t *testing.T) {
 }
 
 func TestLoginStopsWithoutTheLock(t *testing.T) {
-	t.Run("before refreshing an existing login", func(t *testing.T) {
-		f := newCLIFixture(t)
-		f.saveConfigFile(config.File{ClientID: "legacy"})
-		f.addLogin("legacy")
-		f.store.lockErr = errors.New("no locks here")
-		before := f.snapshot()
+	for name, flags := range map[string][]string{"unforced": nil, "forced": {"--force"}} {
+		args := append([]string{"login", "--client-id", "reader"}, flags...)
+		t.Run(name+" before refreshing an existing login", func(t *testing.T) {
+			f := newCLIFixture(t)
+			f.saveConfigFile(config.File{ClientID: "legacy"})
+			f.addLogin("legacy")
+			f.store.lockErr = errors.New("no locks here")
+			before := f.snapshot()
 
-		result := f.run("login", "--client-id", "reader")
+			result := f.run(args...)
 
-		if result.err == nil {
-			t.Fatal("login succeeded, want error")
-		}
-		assertContains(t, result.err.Error(), lockedMessage, "no locks here", "Retry", "winthrop login --force --client-id reader")
-		if len(f.refreshed) != 0 || len(f.deviceRequests) != 0 {
-			t.Fatalf("refreshed = %v, device requests = %v", f.refreshed, f.deviceRequests)
-		}
-		f.assertUnchanged(before)
-	})
-	t.Run("before authorization", func(t *testing.T) {
-		f := newCLIFixture(t)
-		f.store.lockErr = errors.New("no locks here")
-		before := f.snapshot()
+			if result.err == nil {
+				t.Fatal("login succeeded, want error")
+			}
+			assertContains(t, result.err.Error(), lockedMessage, "no locks here", "Retry")
+			if len(f.refreshed) != 0 || len(f.deviceRequests) != 0 {
+				t.Fatalf("refreshed = %v, device requests = %v", f.refreshed, f.deviceRequests)
+			}
+			f.assertUnchanged(before)
+		})
+		t.Run(name+" before authorization", func(t *testing.T) {
+			f := newCLIFixture(t)
+			f.store.lockErr = errors.New("no locks here")
+			before := f.snapshot()
 
-		result := f.run("login", "--client-id", "reader")
+			result := f.run(args...)
 
-		if result.err == nil {
-			t.Fatal("login succeeded, want error")
-		}
-		assertContains(t, result.err.Error(), lockedMessage, "no locks here")
-		if len(f.deviceRequests) != 0 {
-			t.Fatalf("device requests = %v", f.deviceRequests)
-		}
-		f.assertUnchanged(before)
-	})
-	t.Run("before saving", func(t *testing.T) {
-		f := newCLIFixture(t)
-		f.onDeviceToken = func() { f.store.lockErr = errors.New("no locks here") }
-		before := f.snapshot()
+			if result.err == nil {
+				t.Fatal("login succeeded, want error")
+			}
+			assertContains(t, result.err.Error(), lockedMessage, "no locks here")
+			if len(f.deviceRequests) != 0 {
+				t.Fatalf("device requests = %v", f.deviceRequests)
+			}
+			f.assertUnchanged(before)
+		})
+		t.Run(name+" before saving", func(t *testing.T) {
+			f := newCLIFixture(t)
+			f.onDeviceToken = func() { f.store.lockErr = errors.New("no locks here") }
+			before := f.snapshot()
 
-		result := f.run("login", "--client-id", "reader")
+			result := f.run(args...)
 
-		if result.err == nil {
-			t.Fatal("login succeeded, want error")
-		}
-		assertContains(t, result.err.Error(), lockedMessage, "no locks here")
-		if len(f.deviceRequests) != 1 {
-			t.Fatalf("device requests = %v, want the login to have been authorized", f.deviceRequests)
-		}
-		if strings.Contains(result.stdout, "Logged in") || strings.Contains(result.stdout, "Saved") {
-			t.Fatalf("stdout = %q", result.stdout)
-		}
-		f.assertUnchanged(before)
-	})
-}
-
-func TestForcedLoginGoesOnWithoutTheLock(t *testing.T) {
-	f := newCLIFixture(t)
-	f.saveConfigFile(config.File{ClientID: "legacy"})
-	f.addLogin("legacy")
-	f.answerRefresh("legacy", writeLogin)
-	f.store.lockErr = errors.New("no locks here")
-
-	result := f.mustRun("login", "--force", "--client-id", "reader")
-
-	assertContains(t, result.stderr, unlockedNotice, "no locks here", "client ID legacy holds winad_write")
-	if got := strings.Count(result.stderr, unlockedNotice); got != 1 {
-		t.Fatalf("warnings = %d, want 1\n%s", got, result.stderr)
+			if result.err == nil {
+				t.Fatal("login succeeded, want error")
+			}
+			assertContains(t, result.err.Error(), lockedMessage, "no locks here")
+			if len(f.deviceRequests) != 1 {
+				t.Fatalf("device requests = %v, want the login to have been authorized", f.deviceRequests)
+			}
+			if strings.Contains(result.stdout, "Logged in") || strings.Contains(result.stdout, "Saved") {
+				t.Fatalf("stdout = %q", result.stdout)
+			}
+			f.assertUnchanged(before)
+		})
 	}
-	if got := f.storedRefreshToken("reader"); got != "secret-new-refresh" {
-		t.Fatalf("stored refresh token = %q", got)
-	}
-	// The rotated token of the checked login is kept. Only the new login is
-	// recorded.
-	if got := f.storedRefreshToken("legacy"); got != "secret-rotated-legacy" {
-		t.Fatalf("legacy refresh token = %q", got)
-	}
-	f.assertGrants(scopesByClient{"reader": {"offline_access", "winad_read"}})
 }
 
 func TestLogoutStopsWithoutTheLock(t *testing.T) {

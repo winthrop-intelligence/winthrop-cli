@@ -127,10 +127,12 @@ winthrop login --force
 
 The CLI keeps a record of each login's scopes in secure storage, tied to the login they were seen on. When it checks a login that the record does not describe (one made before this version, or changed since by an older version), it refreshes that login to learn its scopes and remembers them, even if the new login is then refused.
 
-Commands running in parallel take turns changing stored logins, using an empty lock file at `~/.config/winthrop/login.lock`. The lock is not held while `login` waits for you to authorize in the browser. If a command cannot get the lock within 10 seconds:
+Commands running in parallel take turns changing stored logins, using an empty lock file at `~/.config/winthrop/login.lock`. The lock is not held while `login` waits for you to authorize in the browser. Nothing changes a stored login without the lock. If a command cannot get it within 45 seconds:
 
-- `login` stops without saving the new login, and `logout` stops without deleting anything. Retry once other `winthrop` commands have finished. `login --force` goes ahead without the lock, with a warning.
-- `token`, `api`, `whoami`, and `doctor` carry on. They still save refreshed tokens, but leave the scope record for later.
+- `login`, with or without `--force`, stops without saving the new login, and `logout` stops without deleting anything.
+- `token`, `api`, `whoami`, and `doctor` still use a cached access token while it is valid. If it has to be refreshed, they stop without refreshing.
+
+Retry once other `winthrop` commands have finished. Taking the lock needs the lock file to exist already, or `~/.config/winthrop` to be writable so that it can be created.
 
 A login made before this version is only protected across different client IDs once it has been used after upgrading (when a command refreshes its token, or `whoami` or `doctor` succeeds), or while the environment, `.env`, or config file names its client ID. `winthrop token` and `winthrop api` reuse a cached access token while it is valid, so they may not record the login for some time. After upgrading, run `winthrop whoami` once for each login you have, with the same environment variables or `.env` that you logged in with.
 

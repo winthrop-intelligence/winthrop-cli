@@ -29,9 +29,8 @@ type downgradeGuard struct {
 	cfg config.Config
 	// overrides are the login flags, to repeat in a suggested command.
 	overrides config.Overrides
-	// force lets the login go on without the login lock.
-	force          bool
-	warnedUnlocked bool
+	// force lets the login go ahead whatever it would lose.
+	force bool
 	// found holds what was learned by refreshing logins that the grant record
 	// does not describe, by client ID.
 	found map[string]finding
@@ -73,21 +72,14 @@ func (a app) newDowngradeGuard(stderr io.Writer, cfg config.Config, overrides co
 	}
 }
 
-// lock takes the login lock. A login stops without it, unless forced, in which
-// case it goes on with locked false.
-func (g *downgradeGuard) lock() (unlock func(), locked bool, err error) {
+// lock takes the login lock. A login, forced or not, stops without it, as it
+// could otherwise overwrite what another command is saving.
+func (g *downgradeGuard) lock() (unlock func(), err error) {
 	unlock, err = g.app.store.Lock()
-	if err == nil {
-		return unlock, true, nil
+	if err != nil {
+		return nil, fmt.Errorf("login stopped, as the stored logins could not be locked; the new login was not saved: %w\nRetry when no other winthrop command is running", err)
 	}
-	if !g.force {
-		return nil, false, fmt.Errorf("login stopped, as the stored logins could not be locked; the new login was not saved: %w\nRetry when no other winthrop command is running. To go ahead without the lock, and without downgrade protection:\n  %s", err, forceCommand(g.overrides))
-	}
-	if !g.warnedUnlocked {
-		g.warnedUnlocked = true
-		fmt.Fprintf(g.stderr, "warning: --force: could not lock the stored logins, so a winthrop command running now may overwrite this login or its record: %v\n", err)
-	}
-	return func() {}, false, nil
+	return unlock, nil
 }
 
 // check returns what a login granting newScopes would lose, as assess does,
@@ -98,7 +90,7 @@ func (g *downgradeGuard) check(ctx context.Context, newScopes []string) (losses 
 	if err := g.learn(ctx); err != nil {
 		return nil, nil, err
 	}
-	unlock, _, err := g.lock()
+	unlock, err := g.lock()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -117,7 +109,7 @@ func (g *downgradeGuard) commit(ctx context.Context, refused refusal, save func(
 	if err := g.learn(ctx); err != nil {
 		return err
 	}
-	unlock, locked, err := g.lock()
+	unlock, err := g.lock()
 	if err != nil {
 		return err
 	}
@@ -130,11 +122,9 @@ func (g *downgradeGuard) commit(ctx context.Context, refused refusal, save func(
 		}
 		refused.warnForced(g.stderr)
 	}
-	if locked {
-		// Listed first, so that a later login checks this one however far saving
-		// gets.
-		g.app.rememberClient(g.cfg)
-	}
+	// Listed first, so that a later login checks this one however far saving
+	// gets.
+	g.app.rememberClient(g.cfg)
 	return save()
 }
 
@@ -273,7 +263,7 @@ func (g *downgradeGuard) learnScopes(ctx context.Context, cfg config.Config) err
 	if _, _, ok := g.unknownLogin(cfg); !ok {
 		return nil
 	}
-	unlock, locked, err := g.lock()
+	unlock, err := g.lock()
 	if err != nil {
 		return err
 	}
@@ -283,7 +273,7 @@ func (g *downgradeGuard) learnScopes(ctx context.Context, cfg config.Config) err
 		unlock()
 		return nil
 	}
-	token, stored, err := g.app.refreshStoredLogin(ctx, cfg, account, refreshToken, locked)
+	token, stored, err := g.app.refreshStoredLogin(ctx, cfg, account, refreshToken)
 	unlock()
 
 	switch {
