@@ -27,6 +27,13 @@ type Store interface {
 	SetActiveAccount(activeKey string, account string) error
 	GetActiveAccount(activeKey string) (string, error)
 	ClearActiveAccount(activeKey string) error
+	SaveGrants(account string, record string) error
+	GetGrants(account string) (string, error)
+	// Lock keeps other processes from writing login state, which is everything
+	// above that saves or deletes, until unlock is called. Whoever reads that
+	// state to decide what to write holds the lock from the read to the write.
+	// It is not re-entrant: taking it again before unlock fails.
+	Lock() (unlock func(), err error)
 }
 
 type KeyringStore struct{}
@@ -103,6 +110,14 @@ func (KeyringStore) ClearActiveAccount(activeKey string) error {
 		return nil
 	}
 	return err
+}
+
+func (KeyringStore) SaveGrants(account string, record string) error {
+	return keyring.Set(service, account, record)
+}
+
+func (KeyringStore) GetGrants(account string) (string, error) {
+	return keyring.Get(service, account)
 }
 
 func digest(value string) string {

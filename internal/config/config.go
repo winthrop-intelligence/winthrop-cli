@@ -29,11 +29,33 @@ type Config struct {
 	Scopes      []string
 }
 
+// Overrides holds settings given as command-line flags. A nil field was not
+// given; a blank one is an error.
+type Overrides struct {
+	ClientID *string
+	Scopes   *string
+}
+
+// Load is LoadWithOverrides without any flags.
 func Load() (Config, error) {
+	return LoadWithOverrides(Overrides{})
+}
+
+// LoadWithOverrides resolves each setting from, in order of precedence: the
+// overrides, the environment, .env in the working directory, the config file
+// (client ID and scopes only) and the built-in default.
+func LoadWithOverrides(overrides Overrides) (Config, error) {
+	if err := overrides.validate(); err != nil {
+		return Config{}, err
+	}
 	if err := LoadEnvFile(); err != nil {
 		return Config{}, err
 	}
-	return LoadFromLookup(os.LookupEnv)
+	file, err := LoadFile()
+	if err != nil {
+		return Config{}, err
+	}
+	return LoadFromLookup(layeredLookup(overrides, os.LookupEnv, file))
 }
 
 func LoadEnvFile() error {
@@ -89,8 +111,39 @@ func (c Config) TokenURL() string {
 	return c.AuthBaseURL + "/oauth/token"
 }
 
+func (c Config) TokenInfoURL() string {
+	return c.AuthBaseURL + "/oauth/token/info"
+}
+
 func (c Config) ScopeString() string {
 	return strings.Join(c.Scopes, " ")
+}
+
+func (o Overrides) validate() error {
+	if o.ClientID != nil && strings.TrimSpace(*o.ClientID) == "" {
+		return errors.New("--client-id must not be blank")
+	}
+	if o.Scopes != nil && strings.TrimSpace(*o.Scopes) == "" {
+		return errors.New("--scopes must not be blank")
+	}
+	return nil
+}
+
+// layeredLookup puts the overrides above env and the config file below it. A
+// variable that is set but empty still counts as set.
+func layeredLookup(overrides Overrides, env func(string) (string, bool), file File) func(string) (string, bool) {
+	flags := map[string]*string{EnvClientID: overrides.ClientID, EnvScopes: overrides.Scopes}
+	saved := map[string]string{EnvClientID: file.ClientID, EnvScopes: file.Scopes}
+	return func(name string) (string, bool) {
+		if value := flags[name]; value != nil {
+			return *value, true
+		}
+		if value, ok := env(name); ok {
+			return value, true
+		}
+		value := saved[name]
+		return value, value != ""
+	}
 }
 
 func envString(lookup func(string) (string, bool), name string, defaultValue string) string {
