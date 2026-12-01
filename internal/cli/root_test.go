@@ -28,6 +28,35 @@ type fakeStore struct {
 	activeAccountErr error
 	refreshTokenErr  error
 	accessTokenErr   error
+	saveRefreshErr   error
+	grantsReadErr    error
+	grantsWriteErr   error
+	grantsWrites     int
+	saveAccessErr    error
+
+	lockErr error
+	locked  bool
+	// onLock runs once, before the lock is next taken, and onUnlock each time it
+	// is released. onSaveRefresh runs once, before the next refresh token is
+	// saved, and onSetActive before the next login is made active. All of them
+	// stand for something happening at that point.
+	onLock        func()
+	onUnlock      func()
+	onSaveRefresh func()
+	onSetActive   func()
+	// afterGetGrants runs once, after the grant record is next read and before
+	// the reader gets it.
+	afterGetGrants func()
+	// With requireLock set, unlockedWrites collects the writes of login state
+	// made without holding the lock.
+	requireLock    bool
+	unlockedWrites []string
+}
+
+func (s *fakeStore) noteWrite(name string) {
+	if s.requireLock && !s.locked {
+		s.unlockedWrites = append(s.unlockedWrites, name)
+	}
 }
 
 type errorWriter struct{}
@@ -43,6 +72,14 @@ func newFakeStore() *fakeStore {
 func (s *fakeStore) Available() error { return nil }
 
 func (s *fakeStore) SaveRefreshToken(account string, token string) error {
+	if hook := s.onSaveRefresh; hook != nil {
+		s.onSaveRefresh = nil
+		hook()
+	}
+	s.noteWrite("save refresh token")
+	if s.saveRefreshErr != nil {
+		return s.saveRefreshErr
+	}
 	s.values["token:"+account] = token
 	return nil
 }
@@ -59,11 +96,16 @@ func (s *fakeStore) GetRefreshToken(account string) (string, error) {
 }
 
 func (s *fakeStore) DeleteRefreshToken(account string) error {
+	s.noteWrite("delete refresh token")
 	delete(s.values, "token:"+account)
 	return nil
 }
 
 func (s *fakeStore) SaveAccessToken(account string, token string) error {
+	s.noteWrite("save access token")
+	if s.saveAccessErr != nil {
+		return s.saveAccessErr
+	}
 	s.values["access:"+account] = token
 	return nil
 }
@@ -80,11 +122,17 @@ func (s *fakeStore) GetAccessToken(account string) (string, error) {
 }
 
 func (s *fakeStore) DeleteAccessToken(account string) error {
+	s.noteWrite("delete access token")
 	delete(s.values, "access:"+account)
 	return nil
 }
 
 func (s *fakeStore) SetActiveAccount(activeKey string, account string) error {
+	if hook := s.onSetActive; hook != nil {
+		s.onSetActive = nil
+		hook()
+	}
+	s.noteWrite("set active account")
 	s.values["active:"+activeKey] = account
 	return nil
 }
@@ -101,8 +149,61 @@ func (s *fakeStore) GetActiveAccount(activeKey string) (string, error) {
 }
 
 func (s *fakeStore) ClearActiveAccount(activeKey string) error {
+	s.noteWrite("clear active account")
 	delete(s.values, "active:"+activeKey)
 	return nil
+}
+
+func (s *fakeStore) SaveGrants(account string, record string) error {
+	s.noteWrite("save grants")
+	if s.grantsWriteErr != nil {
+		return s.grantsWriteErr
+	}
+	s.grantsWrites++
+	s.values[account] = record
+	return nil
+}
+
+func (s *fakeStore) GetGrants(account string) (string, error) {
+	if s.grantsReadErr != nil {
+		return "", s.grantsReadErr
+	}
+	value, ok := s.values[account]
+	if hook := s.afterGetGrants; hook != nil {
+		s.afterGetGrants = nil
+		hook()
+	}
+	if !ok {
+		return "", keyring.ErrNotFound
+	}
+	return value, nil
+}
+
+// Lock fails at once while the lock is held, where the real one waits and then
+// gives up. So a command that takes it twice, or that runs while another holds
+// it, sees what it would after that wait.
+func (s *fakeStore) Lock() (unlock func(), err error) {
+	if hook := s.onLock; hook != nil {
+		s.onLock = nil
+		hook()
+	}
+	if s.lockErr != nil {
+		return nil, s.lockErr
+	}
+	if s.locked {
+		return nil, errors.New("lock is held")
+	}
+	s.locked = true
+	return func() {
+		s.locked = false
+		if s.onUnlock != nil {
+			s.onUnlock()
+		}
+	}, nil
+}
+
+func writeTokenInfo(w http.ResponseWriter, scopes ...string) {
+	_ = json.NewEncoder(w).Encode(map[string]any{"scope": scopes})
 }
 
 func cachedTokenPayload(t *testing.T, accessToken string, expiresAt time.Time) string {
@@ -628,6 +729,10 @@ func TestTokenCommandClearsCachedAccessTokenWhenRefreshOmitsExpiry(t *testing.T)
 
 func TestWhoamiRefreshesTokenAndPrintsIdentity(t *testing.T) {
 	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token/info" {
+			writeTokenInfo(w, "winad_read", "offline_access")
+			return
+		}
 		if r.URL.Path != "/oauth/token" {
 			t.Fatalf("auth path = %s", r.URL.Path)
 		}
@@ -678,7 +783,7 @@ func TestWhoamiRefreshesTokenAndPrintsIdentity(t *testing.T) {
 	}
 
 	got := stdout.String()
-	for _, want := range []string{"id=subject", "email=user@example.com"} {
+	for _, want := range []string{"id=subject", "email=user@example.com", "Scopes: winad_read offline_access\n"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("stdout = %q, want %q", got, want)
 		}
@@ -687,6 +792,10 @@ func TestWhoamiRefreshesTokenAndPrintsIdentity(t *testing.T) {
 
 func TestWhoamiJSONPrintsIdentity(t *testing.T) {
 	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token/info" {
+			writeTokenInfo(w, "winad_read")
+			return
+		}
 		if r.URL.Path != "/oauth/token" {
 			t.Fatalf("auth path = %s", r.URL.Path)
 		}
@@ -1108,6 +1217,8 @@ func TestDoctorJSONReportsAccessTokenCacheState(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		case http.MethodPost:
 			_ = json.NewEncoder(w).Encode(oauth.TokenResponse{AccessToken: "fresh-access", ExpiresIn: 3600})
+		case http.MethodGet:
+			writeTokenInfo(w, "winad_read")
 		default:
 			t.Fatalf("auth method = %s", r.Method)
 		}
@@ -1219,6 +1330,8 @@ func TestDoctorReportsAccessTokenCacheStatus(t *testing.T) {
 					w.WriteHeader(http.StatusOK)
 				case http.MethodPost:
 					_ = json.NewEncoder(w).Encode(oauth.TokenResponse{AccessToken: "fresh-access", ExpiresIn: 3600})
+				case http.MethodGet:
+					writeTokenInfo(w, "winad_read")
 				default:
 					t.Fatalf("auth method = %s", r.Method)
 				}

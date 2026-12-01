@@ -48,6 +48,10 @@ type app struct {
 type cachedAccessToken struct {
 	AccessToken string `json:"access_token"`
 	ExpiresAt   string `json:"expires_at"`
+	// Login identifies the refresh token stored along with the access token.
+	// Older versions do not save it, and scopes are never recorded from an entry
+	// without it.
+	Login string `json:"login,omitempty"`
 }
 
 type accessTokenCacheState int
@@ -63,6 +67,7 @@ const (
 
 type accessTokenCacheStatus struct {
 	Token     oauth.TokenResponse
+	Login     string
 	ExpiresAt time.Time
 	State     accessTokenCacheState
 	Err       error
@@ -75,9 +80,11 @@ type versionOutput struct {
 }
 
 type whoamiOutput struct {
-	Subject  string       `json:"subject"`
-	Summary  string       `json:"summary"`
-	Identity api.Identity `json:"identity"`
+	Subject     string       `json:"subject"`
+	Summary     string       `json:"summary"`
+	Identity    api.Identity `json:"identity"`
+	Scopes      []string     `json:"scopes,omitempty"`
+	ScopesError string       `json:"scopes_error,omitempty"`
 }
 
 type doctorOutput struct {
@@ -141,72 +148,6 @@ func newRootCommand(a app) *cobra.Command {
 		a.versionCommand(),
 	)
 	return cmd
-}
-
-func (a app) loginCommand() *cobra.Command {
-	return a.withUpdateNotice(noFileCompletionCommand(&cobra.Command{
-		Use:   "login",
-		Short: "Log in with OAuth2 Device Authorization Grant",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
-			if err != nil {
-				return stderrError(cmd, err)
-			}
-			oc := oauth.Client{Config: cfg, HTTP: a.httpClient}
-			ctx, cancel := context.WithTimeout(cmd.Context(), loginTimeout)
-			defer cancel()
-
-			device, err := oc.RequestDeviceAuthorization(ctx)
-			if err != nil {
-				return stderrError(cmd, fmt.Errorf("request device authorization: %w", err))
-			}
-
-			verificationURL := device.VerificationURI
-			if device.VerificationURIComplete != "" {
-				verificationURL = device.VerificationURIComplete
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Open this URL: %s\n", verificationURL)
-			fmt.Fprintf(cmd.OutOrStdout(), "Enter code: %s\n", device.UserCode)
-			if a.browserOpener != nil && a.browserOpener(verificationURL) == nil {
-				fmt.Fprintln(cmd.OutOrStdout(), "Opened browser.")
-			}
-			fmt.Fprintln(cmd.OutOrStdout(), "Waiting for authorization...")
-
-			pollCtx := ctx
-			if device.ExpiresIn > 0 {
-				var pollCancel context.CancelFunc
-				pollCtx, pollCancel = context.WithTimeout(ctx, time.Duration(device.ExpiresIn)*time.Second)
-				defer pollCancel()
-			}
-			token, err := oc.PollToken(pollCtx, device)
-			if err != nil {
-				return stderrError(cmd, fmt.Errorf("login failed: %w", err))
-			}
-			if token.RefreshToken == "" {
-				return stderrError(cmd, errors.New("login succeeded but no refresh token was returned; include offline_access in WINTHROP_SCOPES and run winthrop login again"))
-			}
-
-			identity, identityErr := api.Client{Config: cfg, HTTP: a.httpClient}.Me(cmd.Context(), token.AccessToken)
-			subject := api.Subject(identity)
-			account := store.RefreshAccount(cfg, subject)
-			if err := a.store.SaveRefreshToken(account, token.RefreshToken); err != nil {
-				return stderrError(cmd, fmt.Errorf("store refresh token: %w", err))
-			}
-			if err := a.saveAccessToken(account, token, time.Now()); err != nil {
-				return stderrError(cmd, fmt.Errorf("cache login access token: %w", err))
-			}
-			if err := a.store.SetActiveAccount(store.ActiveKey(cfg), account); err != nil {
-				return stderrError(cmd, fmt.Errorf("store active login: %w", err))
-			}
-
-			if identityErr == nil {
-				fmt.Fprintf(cmd.OutOrStdout(), "Logged in as:\n%s\n", api.Summary(identity))
-				return nil
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Logged in. Could not fetch current user: %v\n", identityErr)
-			return nil
-		},
-	}))
 }
 
 func (a app) tokenCommand() *cobra.Command {
@@ -319,14 +260,25 @@ func (a app) whoamiCommand() *cobra.Command {
 			if err != nil {
 				return stderrError(cmd, err)
 			}
+			scopes, scopesErr := a.lookupScopes(cmd.Context(), cfg, token.AccessToken)
 			if jsonOutputRequested(cmd) {
-				return writeJSON(cmd, whoamiOutput{
+				output := whoamiOutput{
 					Subject:  api.Subject(identity),
 					Summary:  api.Summary(identity),
 					Identity: identity,
-				})
+					Scopes:   scopes,
+				}
+				if scopesErr != nil {
+					output.ScopesError = scopesErr.Error()
+				}
+				return writeJSON(cmd, output)
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), api.Summary(identity))
+			if scopesErr != nil {
+				fmt.Fprintf(cmd.OutOrStdout(), "Scopes: unavailable (%v)\n", scopesErr)
+				return nil
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), scopesLine(scopes))
 			return nil
 		},
 	})
@@ -342,21 +294,8 @@ func (a app) logoutCommand() *cobra.Command {
 			if err != nil {
 				return stderrError(cmd, err)
 			}
-			activeKey := store.ActiveKey(cfg)
-			account, err := a.store.GetActiveAccount(activeKey)
-			if err != nil && !errors.Is(err, keyring.ErrNotFound) {
-				return stderrError(cmd, fmt.Errorf("read stored login: %w", err))
-			}
-			if account != "" {
-				if err := a.store.DeleteRefreshToken(account); err != nil {
-					return stderrError(cmd, fmt.Errorf("delete refresh token: %w", err))
-				}
-				if err := a.store.DeleteAccessToken(account); err != nil {
-					return stderrError(cmd, fmt.Errorf("delete cached access token: %w", err))
-				}
-			}
-			if err := a.store.ClearActiveAccount(activeKey); err != nil {
-				return stderrError(cmd, fmt.Errorf("clear active login: %w", err))
+			if err := a.deleteLogin(cmd.ErrOrStderr(), cfg); err != nil {
+				return stderrError(cmd, err)
 			}
 			return renderLogout(cmd, logoutOutput{LoggedOut: true})
 		},
@@ -410,7 +349,7 @@ func (a app) buildDoctorReport(ctx context.Context) doctorOutput {
 
 	cfg, cfgErr := config.Load()
 	if cfgErr != nil {
-		addFail("config", cfgErr, fmt.Sprintf("export %s=https://auth.example.com %s=https://api.example.com %s=your-client-id", config.EnvAuthBaseURL, config.EnvAPIBaseURL, config.EnvClientID))
+		addFail("config", cfgErr, configFix())
 	} else {
 		addOK("config")
 	}
@@ -448,13 +387,27 @@ func (a app) buildDoctorReport(ctx context.Context) doctorOutput {
 	default:
 		addOK("login")
 		report.Checks = append(report.Checks, a.accessTokenCacheCheck(account, time.Now()))
-		if _, err := a.refreshAccessToken(ctx, cfg); err != nil {
-			addFail("token_refresh", err, "run winthrop login again")
+		if token, err := a.refreshAccessToken(ctx, cfg); err != nil {
+			fix := "run winthrop login again"
+			if errors.Is(err, errNotLocked) {
+				fix = "retry when no other winthrop command is running"
+			}
+			addFail("token_refresh", err, fix)
 		} else {
 			addOK("token_refresh")
+			report.Checks = append(report.Checks, a.scopesCheck(ctx, cfg, token.AccessToken))
 		}
 	}
 	return report
+}
+
+// configFix says where the settings that doctor loads come from.
+func configFix() string {
+	fix := fmt.Sprintf("correct the setting named above: check %s, %s, %s and %s in the environment and .env", config.EnvAuthBaseURL, config.EnvAPIBaseURL, config.EnvClientID, config.EnvScopes)
+	if path, err := config.FilePath(); err == nil {
+		fix += ", and the config file " + path
+	}
+	return fix
 }
 
 func renderDoctorText(cmd *cobra.Command, report doctorOutput) {
@@ -669,43 +622,6 @@ func updateSuggestedArgv(targetVersion string) []string {
 	return argv
 }
 
-func (a app) refreshAccessToken(ctx context.Context, cfg config.Config) (oauth.TokenResponse, error) {
-	activeKey := store.ActiveKey(cfg)
-	account, err := a.store.GetActiveAccount(activeKey)
-	if errors.Is(err, keyring.ErrNotFound) {
-		return oauth.TokenResponse{}, errors.New("not logged in; run winthrop login")
-	}
-	if err != nil {
-		return oauth.TokenResponse{}, fmt.Errorf("read stored login: %w", err)
-	}
-	if account == "" {
-		return oauth.TokenResponse{}, errors.New("stored login is invalid; run winthrop logout, then run winthrop login")
-	}
-	if status := a.inspectAccessTokenCache(account, time.Now()); status.State == accessTokenCacheUsable {
-		return status.Token, nil
-	}
-	refreshToken, err := a.store.GetRefreshToken(account)
-	if errors.Is(err, keyring.ErrNotFound) {
-		return oauth.TokenResponse{}, errors.New("could not read stored login; run winthrop login")
-	}
-	if err != nil {
-		return oauth.TokenResponse{}, fmt.Errorf("read refresh token: %w", err)
-	}
-	token, err := oauth.Client{Config: cfg, HTTP: a.httpClient}.Refresh(ctx, refreshToken)
-	if err != nil {
-		return oauth.TokenResponse{}, err
-	}
-	if token.RefreshToken != "" && token.RefreshToken != refreshToken {
-		if err := a.store.SaveRefreshToken(account, token.RefreshToken); err != nil {
-			return oauth.TokenResponse{}, fmt.Errorf("store rotated refresh token: %w", err)
-		}
-	}
-	if err := a.saveAccessToken(account, token, time.Now()); err != nil {
-		return oauth.TokenResponse{}, err
-	}
-	return token, nil
-}
-
 func (a app) inspectAccessTokenCache(account string, now time.Time) accessTokenCacheStatus {
 	raw, err := a.store.GetAccessToken(account)
 	if errors.Is(err, keyring.ErrNotFound) {
@@ -727,6 +643,7 @@ func (a app) inspectAccessTokenCache(account string, now time.Time) accessTokenC
 	}
 	status := accessTokenCacheStatus{
 		Token:     oauth.TokenResponse{AccessToken: cached.AccessToken},
+		Login:     cached.Login,
 		ExpiresAt: expiresAt,
 	}
 	if expiresAt.After(now.Add(tokenRefreshWindow)) {
@@ -772,7 +689,8 @@ func (a app) accessTokenCacheCheck(account string, now time.Time) doctorCheck {
 	}
 }
 
-func (a app) saveAccessToken(account string, token oauth.TokenResponse, now time.Time) error {
+// saveAccessToken caches the access token of the login that holds refreshToken.
+func (a app) saveAccessToken(account string, token oauth.TokenResponse, refreshToken string, now time.Time) error {
 	if token.AccessToken == "" {
 		if err := a.store.DeleteAccessToken(account); err != nil {
 			return fmt.Errorf("clear cached access token: %w", err)
@@ -788,6 +706,7 @@ func (a app) saveAccessToken(account string, token oauth.TokenResponse, now time
 	cached := cachedAccessToken{
 		AccessToken: token.AccessToken,
 		ExpiresAt:   now.Add(time.Duration(token.ExpiresIn) * time.Second).Format(accessTokenTimeFormat),
+		Login:       store.TokenID(refreshToken),
 	}
 	payload, err := json.Marshal(cached)
 	if err != nil {

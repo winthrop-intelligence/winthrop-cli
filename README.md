@@ -44,7 +44,28 @@ Production auth, API, client ID, and scopes are built into the released CLI. Mos
 winthrop login
 ```
 
-To override the built-in defaults, set any of these environment variables:
+### Login Flags and Config File
+
+To use a different OAuth application or request different scopes, pass them to `login` once:
+
+```sh
+winthrop login --client-id "your-client-id" --scopes "winad_read offline_access"
+```
+
+After a successful login that used either flag, the CLI saves both the client ID and the requested scopes to its config file and prints the file's path. Later commands use them in any shell and directory, with nothing to export. A login without these flags never writes the file. `--scopes` takes space-separated scopes and replaces the requested set, so include `offline_access`.
+
+The config file is `~/.config/winthrop/config.toml` on every OS (on Windows, `.config\winthrop\config.toml` in your user profile folder). `XDG_CONFIG_HOME` is not used. You can also edit it by hand. Both keys are optional:
+
+```toml
+client_id = "your-client-id"
+scopes = "winad_read offline_access"
+```
+
+An unknown key, a value that is not a string, or a blank value is an error, and commands that need the configuration stop until the file is fixed. Saving replaces the whole file, so comments added by hand are not kept.
+
+### Environment Variables
+
+To override the built-in defaults or the config file, set any of these environment variables:
 
 ```sh
 # export WINTHROP_AUTH_BASE_URL="https://winad-hq.com"
@@ -59,30 +80,72 @@ Set `WINTHROP_UPDATE_CHECK=0` to disable passive update notices.
 
 You can also put the same keys in a `.env` file in the directory where you run `winthrop`. This works with released binaries too. Real environment variables take precedence over values from `.env`.
 
+### Precedence
+
+Each setting comes from the first of these that provides it:
+
+1. `winthrop login` flags (`--client-id` and `--scopes`)
+2. Environment variables
+3. `.env` in the current directory
+4. The config file (client ID and scopes only)
+5. Built-in defaults
+
+If a variable differs from a value that `login` has just saved, the CLI warns that the variable overrides it in that shell.
+
 ### Read-Only by Default
 
-The built-in client ID belongs to a read-only OAuth application, and the default scopes are `winad_read offline_access`. A plain `winthrop login` can read data but cannot change it; write requests return HTTP 403.
+The built-in client ID belongs to a read-only OAuth application, and the default scopes are `winad_read offline_access`. With nothing else configured, `winthrop login` can read data but cannot change it; write requests return HTTP 403.
 
-Write access requires a different OAuth application. Each application only grants the scopes on its own allow-list, so requesting extra scopes with the default client ID does not add write access. If you need to make changes, ask a WinAD administrator for the client ID of the write-enabled application, then log in with both overrides set:
+Write access requires a different OAuth application. Each application only grants the scopes on its own allow-list, so requesting extra scopes with the default client ID does not add write access. If you need to make changes, ask a WinAD administrator for the client ID of the write-enabled application, then log in once with both flags:
 
 ```sh
-export WINTHROP_CLIENT_ID="write-enabled-client-id"
-export WINTHROP_SCOPES="winad_read winad_write offline_access"
-winthrop login
+winthrop login --client-id "write-enabled-client-id" --scopes "winad_read winad_write offline_access"
 ```
 
-Or set the same two keys in a `.env` file in the directory where you run `winthrop`. Add `winad_verify` to `WINTHROP_SCOPES` if you also record contract verifications.
+Add `winad_verify` to the scopes if you also record contract verifications.
 
 Keep in mind:
 
-- Logins are stored per client ID. Running `winthrop` without these variables, or outside the directory with your `.env`, uses the read-only login, even if you have also logged in with the write-enabled application.
-- Scopes are fixed when you log in; token refreshes keep the original scopes. After changing `WINTHROP_SCOPES`, run `winthrop login` again.
+- Logins are stored per client ID, and each command uses the login of the configured client ID. Environment variables and `.env` still override the saved client ID, so a shell that sets them may use a different login.
+- Scopes are fixed when you log in; token refreshes keep the original scopes. To change them, run `winthrop login` again.
 
-To check which scopes the current login has:
+### Downgrade Protection
+
+`winthrop login` does not give up write access without your agreement. The protected scopes are `winad_write` and `winad_verify`. A login is refused when:
+
+- it would replace the login for the same client ID, that login holds a protected scope, and the new login would drop any of its scopes;
+- the login for another client ID holds a protected scope that the new login would not have (the other login is kept, but this one would not have that access);
+- the scopes of an existing login cannot be determined, and the new login does not have both protected scopes.
+
+The check runs before the browser step, using the requested scopes, and again with the scopes the server granted, before the new login is saved. A refused login leaves your logins and config file as they were. The refusal names the access at risk and shows how to log in with it. If several logins hold different protected scopes, a new login needs all of them; when no application grants them all, delete a login you no longer need or use `--force`. To downgrade on purpose, add `--force` to the same command:
 
 ```sh
-winthrop api /oauth/token/info
+winthrop login --force
 ```
+
+`--force` prints a warning naming what is lost. If you no longer need the protected login, you can delete it instead with `winthrop logout`, which removes the login for the configured client ID (`WINTHROP_CLIENT_ID="that-client-id" winthrop logout` for another one).
+
+The CLI keeps a record of each login's scopes in secure storage, tied to the login they were seen on. When it checks a login that the record does not describe (one made before this version, or changed since by an older version), it refreshes that login to learn its scopes and remembers them, even if the new login is then refused.
+
+Commands running in parallel take turns changing stored logins, using an empty lock file at `~/.config/winthrop/login.lock`. The lock is not held while `login` waits for you to authorize in the browser. Nothing changes a stored login without the lock. If a command cannot get it within 45 seconds:
+
+- `login`, with or without `--force`, stops without saving the new login, and `logout` stops without deleting anything.
+- `token`, `api`, `whoami`, and `doctor` still use a cached access token while it is valid. If it has to be refreshed, they stop without refreshing.
+
+Retry once other `winthrop` commands have finished. Taking the lock needs the lock file to exist already, or `~/.config/winthrop` to be writable so that it can be created.
+
+A login made before this version is only protected across different client IDs once it has been used after upgrading (when a command refreshes its token, or `whoami` or `doctor` succeeds), or while the environment, `.env`, or config file names its client ID. `winthrop token` and `winthrop api` reuse a cached access token while it is valid, so they may not record the login for some time. After upgrading, run `winthrop whoami` once for each login you have, with the same environment variables or `.env` that you logged in with.
+
+### Checking Scopes
+
+`winthrop whoami` and `winthrop doctor` show the scopes of the current login, and `winthrop login` prints the scopes it was granted:
+
+```sh
+winthrop whoami
+winthrop doctor
+```
+
+With `--json`, `whoami` adds a `scopes` array, or `scopes_error` if the lookup failed. A failed lookup does not make either command fail.
 
 ## Interactive Login
 
@@ -90,7 +153,7 @@ winthrop api /oauth/token/info
 winthrop login
 ```
 
-The command prints a verification URL and user code, attempts to open the browser, then waits until the device flow is approved, denied, expired, or timed out. On success, it stores the refresh token securely and prints the current user when `/api/v1/users/me` is available.
+The command prints a verification URL and user code, attempts to open the browser, then waits until the device flow is approved, denied, expired, or timed out. On success, it stores the refresh token securely, prints the current user when `/api/v1/users/me` is available, and lists the granted scopes. See [Configuration](#configuration) for `--client-id`, `--scopes`, and `--force`.
 
 ## Access Tokens
 
@@ -181,12 +244,12 @@ For PowerShell, add the output of `winthrop completion powershell` to your profi
 ## Commands
 
 ```sh
-winthrop login    # start device authorization login
+winthrop login    # start device authorization login (--client-id, --scopes, --force)
 winthrop token    # print a short-lived access token
 winthrop api PATH # make an authenticated GET request to the Winthrop API
-winthrop whoami   # print the current user from /api/v1/users/me
-winthrop logout   # delete the stored refresh token
-winthrop doctor   # check config, storage, reachability, and login state
+winthrop whoami   # print the current user and token scopes
+winthrop logout   # delete the stored login for the configured client ID
+winthrop doctor   # check config, storage, reachability, login state, and scopes
 winthrop update   # update the CLI from the latest GitHub release
 winthrop version  # print version and build metadata
 winthrop completion SHELL # generate shell completion scripts
@@ -202,11 +265,12 @@ winthrop doctor
 
 Common fixes:
 
-- Missing config: export `WINTHROP_AUTH_BASE_URL`, `WINTHROP_API_BASE_URL`, and `WINTHROP_CLIENT_ID`.
+- Missing or invalid config: fix the setting named in the error, in the environment, `.env`, or `~/.config/winthrop/config.toml`.
 - Secure storage failure: unlock or configure your OS credential store.
 - Not logged in: run `winthrop login`.
 - Token refresh failure: run `winthrop login` again.
-- HTTP 403 on writes: the current login is read-only. See [Read-Only by Default](#read-only-by-default).
+- HTTP 403 on writes: check the scopes shown by `winthrop whoami`. Without `winad_write` the login is read-only; see [Read-Only by Default](#read-only-by-default).
+- Login refused: it would lose write access. See [Downgrade Protection](#downgrade-protection).
 - Auth/API unreachable: verify the base URL environment variables and network access.
 
 ## Releases

@@ -25,6 +25,9 @@ var (
 	ErrSlowDown             = errors.New("slow down")
 	ErrAccessDenied         = errors.New("access denied")
 	ErrExpiredToken         = errors.New("device code expired")
+	// ErrInvalidGrant means the server rejected the grant itself, for example
+	// a refresh token that has expired or been revoked.
+	ErrInvalidGrant = errors.New("invalid_grant")
 )
 
 type HTTPDoer interface {
@@ -143,6 +146,10 @@ func (c Client) postForm(ctx context.Context, endpoint string, form url.Values, 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return c.send(req, out)
+}
+
+func (c Client) send(req *http.Request, out any) error {
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient().Do(req)
@@ -183,6 +190,11 @@ func parseOAuthError(status int, body []byte) error {
 			return ErrAccessDenied
 		case "expired_token":
 			return ErrExpiredToken
+		case "invalid_grant":
+			if oe.ErrorDescription != "" {
+				return fmt.Errorf("%w: %s", ErrInvalidGrant, oe.ErrorDescription)
+			}
+			return ErrInvalidGrant
 		}
 		if oe.Error != "" {
 			if oe.ErrorDescription != "" {
