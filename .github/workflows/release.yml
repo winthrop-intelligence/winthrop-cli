@@ -102,7 +102,7 @@ jobs:
           sha256sum winthrop_* > checksums.txt
 
       - name: Publish release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5
         with:
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
